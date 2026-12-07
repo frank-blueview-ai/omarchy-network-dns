@@ -70,7 +70,88 @@ Panel {
   readonly property string connectionPhrase: connectionPhrases[connectionPhraseIndex % connectionPhrases.length]
   readonly property bool networkManagerAvailable: Networking.backend === NetworkBackendType.NetworkManager
   readonly property var networkDevices: Networking.devices ? Networking.devices.values : []
-  readonly property var wifiDevice: findDevice(DeviceType.Wifi)
+  property string managedAdapter: ""
+  property string adapterError: ""
+  readonly property var wifiAdapters: networkDevices.filter(d => d && d.type === DeviceType.Wifi)
+  readonly property var wifiDevice: wifiAdapters.find(d => d.name === managedAdapter) || findDevice(DeviceType.Wifi)
+  readonly property string shownAdapter: wifiDevice && (managedAdapter || !wiredDevice || !wiredDevice.connected) ? wifiDevice.name : ""
+  readonly property bool profileReady: !!shownAdapter && info.iface === shownAdapter && !!info.uuid
+  readonly property string helperDirectory: dnsHelper.substring(0, dnsHelper.lastIndexOf("/") + 1)
+
+  property var adapterNames: ({})
+  Process {
+    id: namesProc
+    command: [root.helperDirectory + "network-adapter", "names"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: { try { root.adapterNames = JSON.parse(text) } catch (_) {} }
+    }
+  }
+  onWifiAdaptersChanged: Qt.callLater(function() { if (!namesProc.running) namesProc.running = true })
+
+  function chooseAdapter(name) {
+    if (busy || bandBusy || preferenceProc.running) return
+    cancelPasswordPrompt()
+    managedAdapter = name
+    adapterError = ""
+    failureReason = ""
+    refresh(true)
+  }
+
+  property string editorDevice: ""
+  property string editorUuid: ""
+  property string editorError: ""
+  readonly property bool editorSaving: ipSave.running
+  function editAddresses() {
+    if (!shownAdapter || info.iface !== shownAdapter || editorSaving) return
+    editorError = ""
+    editorUuid = info.uuid || ""
+    editorDevice = shownAdapter
+  }
+
+  function finishEditor() {
+    editorDevice = ""
+    editorError = ""
+    if (opened && panel.loadedContent) panel.loadedContent.forceActiveFocus()
+  }
+
+  function advancedEditor(uuid) {
+    const args = [helperDirectory + "network-adapter", "edit", editorDevice, uuid]
+    root.bar.run("omarchy-launch-floating-terminal-with-presentation " + Util.shellQuote(args.map(Util.shellQuote).join(" ")))
+    close()
+  }
+
+  function saveEditor(uuid, data) {
+    if (!editorDevice || editorSaving) return
+    editorError = ""
+    ipSave.command = [helperDirectory + "network-adapter", "save", editorDevice, uuid, JSON.stringify(data)]
+    ipSave.running = true
+  }
+  Process {
+    id: ipSave
+    stderr: StdioCollector { id: ipError; waitForEnd: true }
+    onExited: function(code) {
+      if (code) { root.editorError = ipError.text.trim(); return }
+      root.finishEditor()
+      root.refresh()
+    }
+  }
+
+  Process {
+    id: preferenceProc
+    stderr: StdioCollector { id: preferenceError; waitForEnd: true }
+    onExited: function(code) {
+      root.adapterError = code ? preferenceError.text.trim() : ""
+      root.refresh()
+    }
+  }
+
+  function preferAdapter() {
+    if (!profileReady || preferenceProc.running) return
+    adapterError = ""
+    preferenceProc.command = [helperDirectory + "network-adapter", "prefer", shownAdapter, info.uuid]
+    preferenceProc.running = true
+  }
   readonly property var wifiNetworkObjects: wifiDevice && wifiDevice.networks ? wifiDevice.networks.values : []
   readonly property var connectedWifiNetwork: findConnectedWifiNetwork()
   property var wifiNetworks: []
@@ -173,7 +254,7 @@ Panel {
   // The DNS pills show a choice the moment it's made, and fall back if it fails.
   // The speed test needs an interface to test, so its hero action only
   // appears once there is one.
-  readonly property bool canRunSpeedTest: !!info.iface
+  readonly property bool canRunSpeedTest: !!info.iface && (!shownAdapter || info.primary === shownAdapter)
   property int bandIndex: 0
   // The band section has up to two cursor rows: the Automatic switch on the
   // header line, then the pills. Same shape as wifiActionFocused.
@@ -230,6 +311,7 @@ Panel {
     // network target; both cards are their own plugins now.
     function showQr() { root.summonWifiQr(true) }
     function speedTest() { root.summonSpeedTest() }
+    function editIpv4() { root.open(); root.editAddresses() }
     function openCaptivePortal() { root.openCaptivePortal() }
     function checkConnectivity() { root.checkConnectivity() }
   }
@@ -347,6 +429,7 @@ Panel {
       // Drop a restart armed by this open: without it a close/reopen inside
       // the 100ms window reuses the running timer and re-enables the scanner
       // almost immediately, undoing the deferral #6605 restored.
+      finishEditor()
       scanRestart.stop()
       // Reset throughput tracking so the next open doesn't compute a fake
       // rate from a sample taken minutes ago.
@@ -397,6 +480,14 @@ Panel {
     if (selectedIndex < 0 || selectedIndex >= wifiNetworks.length || !canForgetNetwork(wifiNetworks[selectedIndex])) {
       wifiActionFocused = false
     }
+  }
+
+  onShownAdapterChanged: {
+    info = ({})
+    bandAvailable = []
+    bandSelected = "auto"
+    cancelPasswordPrompt()
+    if (opened) Qt.callLater(refresh)
   }
 
   onWifiDeviceChanged: {
@@ -454,7 +545,7 @@ Panel {
   // when both are up, matching the default-route device.
   readonly property var wiredDevice: findDevice(DeviceType.Wired)
   readonly property string kind: {
-    if (wiredDevice && wiredDevice.connected) return "ethernet"
+    if (!shownAdapter && wiredDevice && wiredDevice.connected) return "ethernet"
     if (connectedWifiNetwork) return "wifi"
     // NetworkManager can leave the active profile out of the device's
     // AvailableConnections, and Quickshell only builds known networks from
@@ -589,7 +680,7 @@ Panel {
     if (!detailsProc.running) detailsProc.running = true
     refreshDns()
     if (!bandProc.running) {
-      bandProc.command = ["omarchy-network-band"]
+      bandProc.command = [root.helperDirectory + "adapter-band", root.shownAdapter]
       bandProc.running = true
     }
     // A closed panel has no nearby-network list to fill, and bare refresh()
@@ -628,6 +719,7 @@ Panel {
     // still reported, because nothing is in flight then.
     if (bandBusy && !next.iface) return
 
+    if (shownAdapter && next.iface !== shownAdapter) return
     info = next
     updateThroughput(next)
     updatePingLatency(next)
@@ -755,7 +847,7 @@ Panel {
     if (!band || actionProc.running) return
 
     root.pendingBand = band
-    actionProc.command = ["omarchy-network-band", band]
+    actionProc.command = [helperDirectory + "adapter-band", shownAdapter, band]
     actionProc.running = true
   }
 
@@ -873,7 +965,7 @@ Panel {
   function connectEnterprise(ssid, identity, passphrase) {
     runNetworkAction("connect", networkForSsid(ssid), function(network) {
       enterpriseConnect.secret = passphrase
-      enterpriseConnect.command = ["bash", "-c", Model.enterpriseConnectScript, "nmcli-eap", ssid, identity]
+      enterpriseConnect.command = ["bash", "-c", Model.enterpriseConnectScript, "nmcli-eap", ssid, identity, wifiDevice.name]
       enterpriseConnect.running = true
     })
   }
@@ -915,7 +1007,7 @@ Panel {
   // Pulls everything we want about the active route's interface in one shot.
   Process {
     id: detailsProc
-    command: ["omarchy-network-status", "--verbose"]
+    command: root.shownAdapter ? [root.helperDirectory + "adapter-status", root.shownAdapter] : ["omarchy-network-status", "--verbose"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.updateDetails(text)
@@ -988,7 +1080,7 @@ Panel {
     id: bandProc
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.updateBand(text)
+      onStreamFinished: { if (bandProc.command[1] === root.shownAdapter) root.updateBand(text) }
     }
   }
 
@@ -1001,7 +1093,7 @@ Panel {
     running: root.opened
     onTriggered: {
       if (bandProc.running) return
-      bandProc.command = ["omarchy-network-band"]
+      bandProc.command = [root.helperDirectory + "adapter-band", root.shownAdapter]
       bandProc.running = true
     }
   }
@@ -1093,6 +1185,7 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
+    foreground: "#5ee0a0"
     text: root.icon
     active: root.restricted
     tooltipText: root.hasCaptivePortal ? Commons.I18n.t("network.signInToNetwork")
@@ -1130,11 +1223,11 @@ Panel {
     content: PanelKeyCatcher {
       id: keyCatcher
       property alias heroMeta: heroMeta
-      implicitHeight: column.implicitHeight
+      implicitHeight: root.editorDevice ? editorLoader.implicitHeight : column.implicitHeight
       anchors.fill: parent
       // Freeze the cursor model while the inline password prompt is open;
       // the TextField inside owns input until Esc/Enter/Cancel.
-      blocked: root.passwordSsid !== ""
+      blocked: root.passwordSsid !== "" || !!root.editorDevice
 
       onMoveRequested: function(dx, dy) {
         if (!root.cursorActive) {
@@ -1230,7 +1323,15 @@ Panel {
         else if (t === "w" || t === "W") root.toggleNetwork()
       }
 
+    Loader {
+      id: editorLoader
+      width: parent.width
+      active: !!root.editorDevice
+      visible: active
+      sourceComponent: IpSettings { host: root; strings: dnsStrings }
+    }
     Column {
+      visible: !root.editorDevice
       id: column
       anchors.left: parent.left
       anchors.right: parent.right
@@ -1391,6 +1492,65 @@ Panel {
           root.focusSection = "portal"
         }
         onClicked: root.openCaptivePortal()
+      }
+
+      Column {
+        width: parent.width
+        visible: root.wifiAdapters.length > 0
+        spacing: Style.spacing.labelGap
+
+        PanelSectionHeader { text: dnsStrings.t("manageAdapter") }
+        Flow {
+          width: parent.width
+          spacing: Style.space(4)
+          Repeater {
+            model: root.wifiAdapters
+            Button {
+              required property var modelData
+              // Interface names are external text. The shared button can render markup.
+              readonly property string safeName: modelData.name.replace(/</g, "‹").replace(/>/g, "›")
+              readonly property string labelKey: root.adapterNames[modelData.name] || ""
+              text: labelKey && Object.values(root.adapterNames).filter(k => k === labelKey).length === 1
+                  ? dnsStrings.t(labelKey) : safeName
+              tooltipText: safeName
+              selected: root.shownAdapter === modelData.name
+              enabled: !root.busy && !root.bandBusy && !preferenceProc.running
+              bordered: true
+              focusable: true
+              onClicked: root.chooseAdapter(modelData.name)
+            }
+          }
+        }
+        Flow {
+          width: parent.width
+          spacing: Style.space(4)
+          visible: !!root.shownAdapter && root.info.iface === root.shownAdapter
+          Button {
+            visible: root.profileReady
+            text: dnsStrings.t(root.info.primary === root.shownAdapter ? "internetInUse" : "useInternet")
+            enabled: root.profileReady && root.info.primary !== root.shownAdapter && !preferenceProc.running
+            bordered: true
+            focusable: true
+            onClicked: root.preferAdapter()
+          }
+          Button {
+            text: dnsStrings.t(root.info.method === "auto" ? "ipv4Dhcp" : root.info.method === "manual" ? "ipv4Manual" : "ipv4Setup")
+            enabled: !preferenceProc.running
+            bordered: true
+            focusable: true
+            onClicked: root.editAddresses()
+          }
+        }
+        Text {
+          width: parent.width
+          visible: text !== ""
+          text: root.adapterError
+          textFormat: Text.PlainText
+          wrapMode: Text.Wrap
+          color: root.bar.urgent
+          font.family: root.bar.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
       }
 
       // Connection details: transfer metrics first, then IP/Gateway.

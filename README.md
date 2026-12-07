@@ -2,6 +2,12 @@
 
 Save DNS settings for individual Ethernet and Wi-Fi connections in the Omarchy network panel. Work can send internal domains or individual hostnames to an organization's resolver while sending other queries to a public DNS provider. NetworkManager remembers the settings by connection UUID, so two office Wi-Fi profiles can use different DNS servers.
 
+## New in 1.1.0
+
+Choose a Wi-Fi adapter to view its signal, scan for networks and manage its connection. **Use for internet** makes a connected adapter the preferred Wi-Fi route for new traffic. Other connected adapters stay available as backups.
+
+Open **IPv4 · DHCP…** or **IPv4 · Manual…** for the selected adapter. The native panel shows the profile, device and current address. Choose **Manual** to enter one or more addresses with prefixes, an optional gateway and optional DNS servers. **Apply** writes the selected profile; **Back** discards the draft. Choose **Automatic (DHCP)** to return a static profile to automatic addressing and DNS. **Advanced…** opens NetworkManager’s terminal editor (`nmtui-edit`) for additional profile settings.
+
 ## Screenshots
 
 | Network panel with Work selected | Editing a saved Work profile |

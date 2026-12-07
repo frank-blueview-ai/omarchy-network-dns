@@ -1,0 +1,83 @@
+#!/bin/bash
+export LC_ALL=C
+internet_probe=1.1.1.1
+ping_latency_ms() {
+  local host=$1
+
+  LC_ALL=C ping -I "$iface" -n -c 1 -W 1 "$host" 2>/dev/null | awk -F'time[=<]' '/time[=<]/ { split($2, parts, " "); print parts[1]; exit }'
+}
+
+print_ping_samples() {
+  local gateway=$1
+  local tmpdir router_file internet_file
+  local router_pid="" internet_pid=""
+
+  omarchy-cmd-present ping || return
+  tmpdir=$(mktemp -d) || return
+  router_file="$tmpdir/router"
+  internet_file="$tmpdir/internet"
+
+  if [[ -n $gateway ]]; then
+    ping_latency_ms "$gateway" >"$router_file" &
+    router_pid=$!
+  fi
+
+  ping_latency_ms "$internet_probe" >"$internet_file" &
+  internet_pid=$!
+
+  if [[ -n $router_pid ]]; then
+    wait "$router_pid"
+    printf 'router_ping_ms\t%s\n' "$(cat "$router_file")"
+  fi
+
+  wait "$internet_pid"
+  printf 'internet_ping_ms\t%s\n' "$(cat "$internet_file")"
+  rm -rf "$tmpdir"
+}
+
+print_verbose() {
+  local route_json iface gw src prefix link
+
+  iface=$1
+  [[ -d /sys/class/net/$iface/wireless ]] || return 1
+  printf 'iface\t%s\n' "$iface"
+  uuid=$(nmcli -e no -g GENERAL.CON-UUID dev show "$iface")
+  if [[ $uuid =~ ^[a-f0-9-]{36}$ ]]; then
+    printf 'uuid\t%s\n' "$uuid"
+    printf 'method\t%s\n' "$(nmcli -g ipv4.method con show uuid "$uuid")"
+  fi
+  printf 'primary\t%s\n' "$(ip -j -4 route show default | jq -r 'sort_by(.metric // 0)[0].dev // empty')"
+  gw=$(ip -j -4 route show default dev "$iface" | jq -r '.[0].gateway // empty')
+  read -r src prefix < <(ip -j -4 addr show dev "$iface" | jq -r '.[0].addr_info[0] | [.local // "", .prefixlen // ""] | @tsv')
+  printf 'ip\t%s\nprefix\t%s\ngateway\t%s\n' "$src" "$prefix" "$gw"
+
+  if [[ -r /sys/class/net/$iface/statistics/rx_bytes ]]; then
+    printf 'rx_bytes\t%s\n' "$(cat /sys/class/net/$iface/statistics/rx_bytes)"
+  fi
+  if [[ -r /sys/class/net/$iface/statistics/tx_bytes ]]; then
+    printf 'tx_bytes\t%s\n' "$(cat /sys/class/net/$iface/statistics/tx_bytes)"
+  fi
+
+  if [[ -d /sys/class/net/$iface/wireless ]]; then
+    printf 'type\twifi\n'
+
+    if omarchy-cmd-present iw; then
+      link=$(iw dev "$iface" link 2>/dev/null)
+
+      if [[ -n $link ]]; then
+        printf 'ssid\t%s\n' "$(awk '/SSID:/ { sub(/.*SSID: /, ""); print; exit }' <<<"$link")"
+        printf 'signal_dbm\t%s\n' "$(awk '/signal:/ { print $2; exit }' <<<"$link")"
+        printf 'freq\t%s\n' "$(awk '/freq:/ { print $2; exit }' <<<"$link")"
+        printf 'bitrate\t%s %s\n' "$(awk '/tx bitrate:/ { print $3; exit }' <<<"$link")" "$(awk '/tx bitrate:/ { print $4; exit }' <<<"$link")"
+      fi
+    fi
+  else
+    printf 'type\tethernet\n'
+    [[ -r /sys/class/net/$iface/speed ]] && printf 'speed\t%s\n' "$(cat /sys/class/net/$iface/speed)"
+    [[ -r /sys/class/net/$iface/duplex ]] && printf 'duplex\t%s\n' "$(cat /sys/class/net/$iface/duplex)"
+  fi
+
+  [[ -z $src ]] || print_ping_samples "$gw"
+}
+
+print_verbose "$1"

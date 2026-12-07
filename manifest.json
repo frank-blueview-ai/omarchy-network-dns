@@ -2,16 +2,17 @@
   "schemaVersion": 1,
   "id": "blueview.network-dns",
   "name": "oma-DNS-Work-Home-Configuration",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "author": "The Blue View Group Corporation",
   "license": "PolyForm-Noncommercial-1.0.0 AND MIT",
-  "description": "Save and edit DNS profiles per Ethernet or Wi-Fi connection, including split DNS for work networks.",
+  "description": "Choose a Wi-Fi adapter, set its internet priority, edit DHCP or static IPv4 settings, and manage per-connection DNS.",
   "kinds": ["bar-widget"],
   "entryPoints": {"barWidget": "Panel.qml"},
   "barWidget": {
     "displayName": "oma-DNS-Work-Home-Configuration",
     "description": "Network panel with per-connection DNS profiles",
     "category": "Network",
+    "defaultSection": "right",
     "allowMultiple": false
   },
   "omarchy": {"clonedFrom": "omarchy.network"}

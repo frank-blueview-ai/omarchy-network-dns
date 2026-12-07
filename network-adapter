@@ -1,0 +1,276 @@
+#!/usr/bin/python3
+"""Change routing preference or edit the active Wi-Fi profile on one device."""
+import fcntl
+import json
+import ipaddress
+import re
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def nm(*args):
+    result = subprocess.run(["nmcli", "--wait", "15", "-e", "no", *args],
+                            text=True, capture_output=True, env={**os.environ, "LC_ALL": "C"})
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or "NetworkManager request failed")
+    return result.stdout.strip()
+
+
+def links():
+    rows = nm("-t", "-f", "UUID,TYPE,DEVICE", "connection", "show", "--active")
+    return [(uuid, dev) for uuid, kind, dev in (row.split(":", 2) for row in rows.splitlines())
+            if kind == "802-11-wireless"]
+
+
+def check(dev, uuid):
+    active = links()
+    if (uuid, dev) not in active:
+        raise ValueError("This adapter's active connection has changed. Select it again.")
+    if sum(profile == uuid for profile, _ in active) != 1:
+        raise ValueError("This profile is shared by multiple active adapters. Use separate profiles.")
+    return active
+
+
+def metrics(uuid):
+    return nm("-g", "ipv4.route-metric,ipv6.route-metric", "con", "show", "uuid", uuid).splitlines()
+
+
+def reapply_ip(dev, uuid, values=None):
+    # A full device reapply can also pick up unrelated pending Wi-Fi changes
+    # which require reassociation. Send only the IP changes to the live device.
+    import gi
+    gi.require_version("NM", "1.0")
+    from gi.repository import GLib, NM
+    client = NM.Client.new(None)
+    device = client.get_device_by_iface(dev)
+    if not device:
+        raise ValueError("Adapter no longer available")
+    try:
+        applied, version = device.get_applied_connection(0, None)
+        saved = client.get_connection_by_uuid(uuid)
+        if not saved or applied.get_uuid() != uuid:
+            raise ValueError("The active profile changed. Select the adapter again.")
+        getters = ("get_setting_ip4_config", "get_setting_ip6_config")
+        for index, getter in enumerate(getters[:1] if values == "ipv4" else getters):
+            if isinstance(values, list):
+                getattr(applied, getter)().props.route_metric = int(values[index])
+            else:
+                applied.add_setting(getattr(saved, getter)().duplicate())
+        device.reapply(applied, version, 0, None)
+    except GLib.Error as error:
+        raise ValueError(error.message) from error
+
+
+def apply_metrics(dev, uuid, values):
+    check(dev, uuid)
+    nm("con", "modify", "uuid", uuid, "ipv4.route-metric", values[0], "ipv6.route-metric", values[1])
+    check(dev, uuid)
+    reapply_ip(dev, uuid, values)
+
+
+def prefer(dev, uuid):
+    active = check(dev, uuid)
+    if not default_routes(dev):
+        raise ValueError("This adapter needs an IPv4 default gateway to carry internet traffic.")
+    changes = []
+    try:
+        for profile, device in [(uuid, dev)] + [pair for pair in active if pair != (uuid, dev)]:
+            old = metrics(profile)
+            # Preserve explicitly slower backups. NM normally assigns Wi-Fi metric 600.
+            new = ["550", "550"] if device == dev else [
+                "750" if 0 <= int(value) <= 550 else value for value in old]
+            if old != new:
+                changes.append((device, profile, old))
+                apply_metrics(device, profile, new)
+        # DHCP and router advertisements can reinstall their routes asynchronously.
+        for _ in range(40):
+            best = default_routes()
+            if best and min(best, key=lambda r: r.get("metric", 0)).get("dev") == dev:
+                break
+            time.sleep(0.25)
+        else:
+            raise ValueError("Another route still has priority. Restoring previous settings.")
+    except Exception:
+        errors = []
+        for device, profile, old in reversed(changes):
+            try:
+                apply_metrics(device, profile, old)
+            except ValueError as exc:
+                errors.append(str(exc))
+        if errors:
+            raise ValueError("Could not fully restore route metrics: " + "; ".join(errors))
+        raise
+
+
+def default_routes(device=None):
+    args = ["ip", "-j", "-4", "route", "show", "default"]
+    if device:
+        args.extend(["dev", device])
+    return json.loads(subprocess.check_output(args, text=True))
+
+
+def compatible(dev):
+    import gi
+    gi.require_version("NM", "1.0")
+    from gi.repository import NM
+    client = NM.Client.new(None)
+    device = client.get_device_by_iface(dev)
+    if not device or device.get_device_type() != NM.DeviceType.WIFI:
+        raise ValueError("Wi-Fi adapter is unavailable.")
+    used = {uuid for uuid, other in links() if other != dev}
+    from gi.repository import GLib
+    profiles = {}
+    for c in client.get_connections():
+        if not c.get_setting_wireless() or c.get_uuid() in used:
+            continue
+        try:
+            if device.connection_compatible(c):
+                profiles[c.get_uuid()] = c.get_id()
+        except GLib.Error:
+            continue
+    return profiles
+
+
+IP_FIELDS = ["method", "addresses", "gateway", "dns", "ignore-auto-dns"]
+
+
+def read_ipv4(dev, uuid):
+    profiles = compatible(dev)
+    if uuid not in profiles:
+        raise ValueError("This profile is no longer available on the selected adapter.")
+    result = subprocess.check_output(["nmcli", "-e", "no", "-g", ",".join("ipv4."+k for k in IP_FIELDS),
+                                      "con", "show", "uuid", uuid], text=True)
+    values = dict(zip(IP_FIELDS, result.splitlines(), strict=True))
+    return dict(values, name=profiles[uuid], active=(uuid, dev) in links())
+
+
+def ip_list(text, with_prefix=False):
+    fields = re.split(r"[,\s]+", text.strip()) if text.strip() else []
+    for item in fields:
+        try:
+            if with_prefix and "/" not in item:
+                raise ValueError
+            (ipaddress.IPv4Interface if with_prefix else ipaddress.IPv4Address)(item)
+        except ValueError:
+            raise ValueError("Enter IPv4 addresses with a prefix, such as 192.168.1.20/24." if with_prefix
+                             else "Enter valid IPv4 addresses.") from None
+    return ",".join(fields)
+
+
+def save_ipv4(dev, uuid):
+    payload = json.loads(sys.argv[4])
+    old = read_ipv4(dev, uuid)
+    if old != payload["original"]:
+        raise ValueError("The profile changed. Reopen the editor before saving.")
+    if old["active"]:
+        check(dev, uuid)
+    method = payload["method"]
+    if method not in ("auto", "manual"):
+        raise ValueError("Select DHCP or Manual.")
+    desired = dict(method=method)
+    if method == "manual":
+        desired["addresses"] = ip_list(payload["addresses"], True)
+        if not desired["addresses"]:
+            raise ValueError("Enter at least one IPv4 address with a prefix.")
+        desired["gateway"] = str(ipaddress.IPv4Address(payload["gateway"].strip())) if payload["gateway"].strip() else ""
+        desired["dns"] = ip_list(payload["dns"])
+    elif old["method"] != "auto":
+        desired.update(addresses="", gateway="", dns="", **{"ignore-auto-dns": "no"})
+    changes = {k:v for k,v in desired.items() if v != old[k]}
+    if not changes:
+        return
+    def write(values):
+        args = [arg for key in changes for arg in ("ipv4."+key, values[key])]
+        nm("con", "modify", "uuid", uuid, *args)
+    write(changes)
+    if old["active"]:
+        try:
+            check(dev, uuid)
+            reapply_ip(dev, uuid, "ipv4")
+        except Exception:
+            write(old)
+            raise
+
+
+def edit_offline(dev):
+    import gi
+    import uuid as ids
+    gi.require_version("NM", "1.0")
+    from gi.repository import NM
+    client = NM.Client.new(None)
+    device = client.get_device_by_iface(dev)
+    if not device or device.get_device_type() != NM.DeviceType.WIFI or device.get_active_connection():
+        raise ValueError("Adapter state changed. Reopen IPv4 settings.")
+    in_use = {profile for profile, _ in links()}
+    ids_for_device = compatible(dev)
+    available = [c for c in client.get_connections() if c.get_uuid() in ids_for_device and c.get_uuid() not in in_use]
+    for index, profile in enumerate(available, 1):
+        print(f"{index}. {ascii(profile.get_id())}")
+    choice = input("Choose a saved profile number, or enter N to create a saved Wi-Fi profile: ").strip()
+    if choice.lower() == "n":
+        ssid = input("Network name (SSID): ")
+        if not 1 <= len(ssid.encode()) <= 32:
+            raise ValueError("A Wi-Fi network name must be 1–32 bytes.")
+        uuid = str(ids.uuid4())
+        nm("con", "add", "type", "wifi", "ifname", dev, "ssid", ssid,
+           "con-name", ssid, "connection.uuid", uuid, "connection.autoconnect", "no")
+    elif choice.isdecimal() and 1 <= int(choice) <= len(available):
+        uuid = available[int(choice)-1].get_uuid()
+    else:
+        return
+    if uuid in {profile for profile, _ in links()}:
+        raise ValueError("This profile is now active. Reopen IPv4 settings.")
+    subprocess.run(["nmtui-edit", uuid], check=True)
+    if input(f"Connect this profile on {dev} now? [y/N] ").strip().lower() == "y":
+        if any(profile == uuid or iface == dev for profile, iface in links()):
+            raise ValueError("A connection changed. Select the network in the panel.")
+        subprocess.run(["nmcli", "--ask", "con", "up", "uuid", uuid, "ifname", dev], check=True)
+
+
+def edit(dev, uuid):
+    if not uuid:
+        edit_offline(dev)
+        return
+    if uuid not in compatible(dev):
+        raise ValueError("This profile no longer belongs to the selected adapter.")
+    if (uuid, dev) not in links():
+        subprocess.run(["nmtui-edit", uuid], check=True)
+        return
+    check(dev, uuid)
+    before = nm("-g", "ipv4,ipv6", "con", "show", "uuid", uuid)
+    subprocess.run(["nmtui-edit", uuid], check=True)
+    if before != nm("-g", "ipv4,ipv6", "con", "show", "uuid", uuid):
+        check(dev, uuid)
+        reapply_ip(dev, uuid)
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["names"]:
+            labels = {}
+            for net in Path("/sys/class/net").iterdir():
+                if (net / "wireless").is_dir():
+                    bus = (net / "device/subsystem").resolve().name
+                    labels[net.name] = {"usb": "usbAdapter", "pci": "internalAdapter"}.get(bus, "")
+            print(json.dumps(labels))
+            sys.exit(0)
+        action, dev, uuid = sys.argv[1:4]
+        if action == "prefer":
+            with (Path(os.environ["XDG_RUNTIME_DIR"]) / "omarchy-wifi-preference.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                prefer(dev, uuid)
+        elif action == "profiles":
+            print(json.dumps(compatible(dev)))
+        elif action == "read":
+            print(json.dumps(read_ipv4(dev, uuid)))
+        elif action == "save":
+            save_ipv4(dev, uuid)
+        elif action == "edit":
+            edit(dev, uuid)
+        else:
+            raise ValueError("Unknown adapter action")
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))
